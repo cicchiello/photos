@@ -4,13 +4,40 @@ import os
 import time
 import datetime
 import json
+import shutil
 import requests
 import urllib.request
 
 
+# (connect, read) timeouts in seconds; a stalled socket raises instead of hanging
+REQUEST_TIMEOUT = (10, 120)
+
+# only log timing detail for steps slower than this (seconds)
+SLOW_SECS = 30
+
 
 def nowstr():
     return datetime.datetime.today().strftime('%Y-%b-%d %H:%M:%S')
+
+
+ATTACHMENT_ATTEMPTS = 3
+
+def fetchAttachment(url, filename):
+    # urlopen's timeout applies to each socket operation, so a stalled read raises.
+    # A refused or dropped connection is retried; the file is rewritten from scratch
+    # on each attempt. After the last attempt the exception propagates and the run fails.
+    for _attempt in range(1, ATTACHMENT_ATTEMPTS + 1):
+        try:
+            with urllib.request.urlopen(url, timeout=REQUEST_TIMEOUT[1]) as _resp, \
+                 open(filename, 'wb') as _out:
+                shutil.copyfileobj(_resp, _out)
+            return
+        except Exception as e:
+            print('WARNING(%s:%s): attachment %s failed (attempt %d of %d): %s' %
+                  (__name__, nowstr(), url, _attempt, ATTACHMENT_ATTEMPTS, str(e)))
+            if _attempt == ATTACHMENT_ATTEMPTS:
+                raise
+            time.sleep(5 * _attempt)
 
 
 
@@ -23,7 +50,7 @@ class AllDocsView():
     def getBatch(self, limit, offset):
         _headers = {"Content-Type": "application/json"}
         _url = "%s?limit=%d&skip=%d" % (self._baseurl, limit, offset)
-        _r = requests.get(_url, headers=_headers)
+        _r = requests.get(_url, headers=_headers, timeout=REQUEST_TIMEOUT)
         return json.loads(_r.content) if _r.status_code == 200 else None
 
     def getAllIds(self):
@@ -72,15 +99,18 @@ class Doc():
         _retry = 0
         while _retry < 3:
             try:
-                _r = requests.get(self._doc_url, headers=_headers)
-                self._doc = json.loads(_r.content) if _r.status_code == 200 else None
+                _r = requests.get(self._doc_url, headers=_headers, timeout=REQUEST_TIMEOUT)
+                if _r.status_code != 200:
+                    raise RuntimeError("HTTP %d" % _r.status_code)
+                self._doc = json.loads(_r.content)
                 return self
             except Exception as e:
-                print('WARNING(%s:%s): Exception trap: %s' % (__name__, nowstr(), str(e)))
+                print('WARNING(%s:%s): download of %s failed (attempt %d of 3): %s' %
+                      (__name__, nowstr(), self._doc_id, _retry + 1, str(e)))
                 _retry += 1
                 time.sleep(0.5)
 
-        print('ERROR(%s:%s): Exception trap: %s' % (__name__, nowstr()))
+        print('ERROR(%s:%s): giving up on doc %s after 3 attempts' % (__name__, nowstr(), self._doc_id))
         exit(-1)
 
 
@@ -126,9 +156,12 @@ if __name__ == "__main__":
         'failed_attachments': 0
     }
 
+    _prevEnd = time.monotonic()
     for _id in _allIds:
+        _t0 = time.monotonic()
         _docObj = Doc(_args.db, _id, verbose=_args.verbose).downloadDoc()
         _doc = _docObj.getDoc()
+        _t1 = time.monotonic()
 
         if "_design" in _id:
             if os.path.isdir(_args.dir+"/_design"):
@@ -140,14 +173,23 @@ if __name__ == "__main__":
         with open(_filename, 'w', encoding='utf-8') as f:
             json.dump(_doc, f, ensure_ascii=False, indent=4)
 
+        _t2 = time.monotonic()
         _stats['downloaded_docs'] += 1
 
         if '_attachments' in _doc:
             for _attachmentName, _obj in _doc['_attachments'].items():
                 _attachmentFilename = _args.dir+"/"+_id+"_"+_attachmentName
                 _attachmentUrl = _docObj.getDocurl()+"/"+_attachmentName
-                urllib.request.urlretrieve(_attachmentUrl, _attachmentFilename)
+                fetchAttachment(_attachmentUrl, _attachmentFilename)
                 _stats['downloaded_attachments'] += 1
+        _t3 = time.monotonic()
+
+        # log only when an iteration was slow, so routine runs stay quiet
+        _gap = _t0 - _prevEnd
+        if max(_gap, _t3 - _t0) >= SLOW_SECS:
+            print("SLOW(%s:%s): doc %s: total %.1fs (gap before %.1fs, get %.1fs, write %.1fs, attachments %.1fs)" %
+                  (__name__, nowstr(), _id, _t3 - _t0 + _gap, _gap, _t1 - _t0, _t2 - _t1, _t3 - _t2))
+        _prevEnd = _t3
 
         # report progress
         if (_stats['total_processed'] <= _tenth*len(_allIds)/10.0) and \

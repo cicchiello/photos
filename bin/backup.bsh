@@ -24,7 +24,7 @@ timestamp=$(date)
 echo "INFO:(${timestamp}): invoking ${prog}" >> ${log}
 echo "INFO:(${timestamp}): to backup: ${server}/${db}" >> ${log}
 echo "INFO:(${timestamp}): to dir: ${dirpath}" >> ${log}
-nice ${prog} -db ${server}/${db} -dir ${dirpath} 2>&1 >> ${log}
+nice ${prog} -db ${server}/${db} -dir ${dirpath} >> ${log} 2>&1
 stat=$?
 timestamp=$(date)
 if [ ${stat} -eq 0 ]; then
